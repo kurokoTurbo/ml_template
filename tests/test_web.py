@@ -36,6 +36,18 @@ def test_config_page_loads() -> None:
     assert ">Stop<" not in response.text
 
 
+def test_config_page_preserves_runtime_inputs_while_editing() -> None:
+    client = TestClient(app)
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert "async function refresh({ updateRuntimeFields = false } = {})" in response.text
+    assert "setInterval(refresh, 1000);" in response.text
+    assert "refresh({ updateRuntimeFields: true });" in response.text
+    assert "if (updateRuntimeFields) syncRuntimeFields(status);" in response.text
+
+
 def test_status_rejects_invalid_run_name() -> None:
     client = TestClient(app)
 

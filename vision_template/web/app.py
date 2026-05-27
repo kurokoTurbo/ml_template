@@ -229,6 +229,7 @@ HTML = """
     const message = document.getElementById('message');
     const metrics = [];
     const ctx = document.getElementById('chart').getContext('2d');
+    const runtimeFields = ['learning_rate', 'weight_decay', 'momentum'];
 
     function text(name) { return String(new FormData(form).get(name) || '').trim(); }
     function optionalNumber(name) {
@@ -251,10 +252,10 @@ HTML = """
       if (!response.ok) throw new Error(data.detail || 'request failed');
       return data;
     }
-    async function refresh() {
+    async function refresh({ updateRuntimeFields = false } = {}) {
       const statusResponse = await fetch(`/api/status?${query()}`);
       const status = await statusResponse.json();
-      applyStatus(status);
+      applyStatus(status, { updateRuntimeFields });
       const metricsResponse = await fetch(`/api/metrics?${query()}`);
       metrics.splice(0, metrics.length, ...await metricsResponse.json());
       draw();
@@ -409,10 +410,10 @@ HTML = """
     }
     function formatTick(value) {
       if (value >= 100) return String(Math.round(value));
-      if (value >= 10) return value.toFixed(1).replace(/\.0$/, '');
-      return value.toFixed(2).replace(/\.?0+$/, '');
+      if (value >= 10) return value.toFixed(1).replace(/\\.0$/, '');
+      return value.toFixed(2).replace(/\\.?0+$/, '');
     }
-    function applyStatus(status) {
+    function applyStatus(status, { updateRuntimeFields = false } = {}) {
       document.getElementById('status').textContent = status.status;
       document.getElementById('epoch').textContent = status.epoch;
       document.getElementById('step').textContent = status.global_step;
@@ -422,26 +423,33 @@ HTML = """
       document.getElementById('momentum').textContent = format(status.momentum);
       document.getElementById('run').textContent = status.run_name;
       message.textContent = status.message || '';
-      for (const name of ['learning_rate', 'weight_decay', 'momentum']) {
+      if (updateRuntimeFields) syncRuntimeFields(status);
+    }
+    function syncRuntimeFields(status) {
+      for (const name of runtimeFields) {
         if (status[name] !== null && status[name] !== undefined) form.elements[name].value = status[name];
       }
     }
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       const body = {};
-      for (const name of ['learning_rate', 'weight_decay', 'momentum']) {
+      for (const name of runtimeFields) {
         const value = optionalNumber(name);
         if (value !== undefined) body[name] = value;
       }
-      try { applyStatus(await post('/api/hyperparameters', body)); await refresh(); }
+      try {
+        const status = await post('/api/hyperparameters', body);
+        applyStatus(status, { updateRuntimeFields: true });
+        await refresh();
+      }
       catch (error) { message.textContent = error.message; }
     });
     document.getElementById('loadBtn').onclick = async () => {
       metrics.length = 0;
-      await refresh();
+      await refresh({ updateRuntimeFields: true });
     };
     setInterval(refresh, 1000);
-    refresh();
+    refresh({ updateRuntimeFields: true });
   </script>
 </body>
 </html>
