@@ -175,6 +175,11 @@ class Trainer:
 
             if scheduler is not None:
                 scheduler.step()
+                self._emit_hyperparameter_metric(
+                    epoch=epoch,
+                    global_step=global_step,
+                    status_callback=status_callback,
+                )
 
             monitored = val_loss if val_loss is not None else train_loss
             next_best_metric = best_metric
@@ -280,6 +285,22 @@ class Trainer:
             return
         values = controls.model_dump(exclude_none=True)
         current = self.update_hyperparameters(**values)
+        self._emit_hyperparameter_metric(
+            epoch=epoch,
+            global_step=global_step,
+            status_callback=status_callback,
+            values=current,
+        )
+
+    def _emit_hyperparameter_metric(
+        self,
+        *,
+        epoch: int,
+        global_step: int,
+        status_callback: Any | None,
+        values: dict[str, float | None] | None = None,
+    ) -> None:
+        current = values if values is not None else self.current_hyperparameters()
         metric = {
             "type": "hparams",
             "epoch": epoch,

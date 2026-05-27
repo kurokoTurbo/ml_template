@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import time
+
 from fastapi.testclient import TestClient
 
+import vision_template.web.app as web_app
+from vision_template.checkpoints import load_checkpoint
 from vision_template.config import TrainerConfig
 from vision_template.trainer import Trainer
 from vision_template.web.app import app
@@ -20,6 +24,22 @@ def custom_payload(tmp_path, run_name="api-tiny"):
         "loss": {"factory": "tests.factories:create_loss"},
         "optimizer": {"name": "sgd", "learning_rate": 0.05},
     }
+
+
+def slow_payload(tmp_path, run_name="api-slow"):
+    payload = custom_payload(tmp_path, run_name=run_name)
+    payload.update(
+        {
+            "epochs": 2,
+            "batch_size": 4,
+            "dataset": {
+                "mode": "custom",
+                "custom": {"dataloaders_factory": "tests.factories:create_slow_dataloaders"},
+            },
+            "scheduler": {"name": "step", "step_size": 1, "gamma": 0.1},
+        }
+    )
+    return payload
 
 
 def test_config_page_loads() -> None:
@@ -116,3 +136,46 @@ def test_hyperparameter_update_writes_controls_file(tmp_path) -> None:
     assert response.json()["learning_rate"] == 0.01
     assert response.json()["weight_decay"] == 0.2
     assert (tmp_path / "api-tiny" / "controls.json").exists()
+
+
+def test_web_lr_update_keeps_active_scheduler_in_sync(tmp_path) -> None:
+    client = TestClient(app)
+    config = TrainerConfig(**slow_payload(tmp_path))
+    try:
+        web_app.service.start(config)
+        assert web_app.service.wait_for_metric(timeout=5) is not None
+
+        response = client.post(
+            "/api/hyperparameters",
+            params={"run_name": "api-slow", "checkpoint_dir": str(tmp_path)},
+            json={"learning_rate": 0.02},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["learning_rate"] == 0.02
+        status = _wait_for_service_status({"completed", "failed"})
+        assert status.status == "completed"
+        checkpoint = load_checkpoint(tmp_path / "api-slow" / "latest.pt", map_location="cpu")
+        param_group = checkpoint["optimizer"]["param_groups"][0]
+        status_response = client.get(
+            "/api/status",
+            params={"run_name": "api-slow", "checkpoint_dir": str(tmp_path)},
+        )
+
+        assert param_group["lr"] == 0.0002
+        assert checkpoint["scheduler"]["base_lrs"] == [0.02]
+        assert status_response.json()["learning_rate"] == 0.0002
+    finally:
+        if web_app.service.status().status not in {"completed", "failed", "stopped", "idle"}:
+            web_app.service.stop()
+            _wait_for_service_status({"stopped", "completed", "failed"})
+
+
+def _wait_for_service_status(statuses: set[str]):
+    status = web_app.service.status()
+    for _ in range(100):
+        status = web_app.service.status()
+        if status.status in statuses:
+            break
+        time.sleep(0.05)
+    return status
