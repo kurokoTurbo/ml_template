@@ -81,6 +81,18 @@ class SchedulerConfig(BaseModel):
     gamma: float = Field(default=0.1, gt=0)
 
 
+class RuntimeHyperparameters(BaseModel):
+    learning_rate: float | None = Field(default=None, gt=0)
+    weight_decay: float | None = Field(default=None, ge=0)
+    momentum: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_non_empty(self) -> "RuntimeHyperparameters":
+        if self.learning_rate is None and self.weight_decay is None and self.momentum is None:
+            raise ValueError("At least one runtime hyperparameter is required")
+        return self
+
+
 class TrainerConfig(BaseModel):
     run_name: str = "default"
     seed: int = 42
@@ -118,4 +130,7 @@ class StatusSnapshot(BaseModel):
     global_step: int = 0
     latest_train_loss: float | None = None
     latest_val_loss: float | None = None
+    learning_rate: float | None = None
+    weight_decay: float | None = None
+    momentum: float | None = None
     message: str = ""

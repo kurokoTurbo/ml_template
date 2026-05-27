@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,9 +11,11 @@ from vision_template.checkpoints import (
     append_metric,
     load_checkpoint,
     read_metrics,
+    read_json,
     restore_rng_state,
     save_checkpoint,
     save_resolved_config,
+    write_json,
 )
 from vision_template.components import (
     build_dataloaders,
@@ -23,7 +26,7 @@ from vision_template.components import (
     resolve_device,
     seed_everything,
 )
-from vision_template.config import StatusSnapshot, TrainerConfig
+from vision_template.config import RuntimeHyperparameters, StatusSnapshot, TrainerConfig
 
 
 @dataclass(slots=True)
@@ -40,10 +43,15 @@ class Trainer:
         self.metrics_path = self.run_dir / "metrics.jsonl"
         self.latest_path = self.run_dir / "latest.pt"
         self.best_path = self.run_dir / "best.pt"
+        self.controls_path = self.run_dir / "controls.json"
+        self.status_path = self.run_dir / "status.json"
         self.pause_event = threading.Event()
         self.stop_event = threading.Event()
         self.pause_event.set()
         self._optimizer: Any = None
+        self._scheduler: Any = None
+        self._optimizer_lock = threading.Lock()
+        self._controls_mtime: float | None = None
 
     def pause(self) -> None:
         self.pause_event.clear()
@@ -55,17 +63,51 @@ class Trainer:
         self.stop_event.set()
         self.pause_event.set()
 
-    def update_learning_rate(self, learning_rate: float) -> None:
+    def update_hyperparameters(
+        self,
+        *,
+        learning_rate: float | None = None,
+        weight_decay: float | None = None,
+        momentum: float | None = None,
+    ) -> dict[str, float | None]:
         if self._optimizer is None:
-            return
-        for group in self._optimizer.param_groups:
-            group["lr"] = learning_rate
+            return self.current_hyperparameters()
+        with self._optimizer_lock:
+            for group in self._optimizer.param_groups:
+                if learning_rate is not None:
+                    group["lr"] = learning_rate
+                if weight_decay is not None:
+                    group["weight_decay"] = weight_decay
+                if momentum is not None and "momentum" in group:
+                    group["momentum"] = momentum
+            if learning_rate is not None and self._scheduler is not None and hasattr(self._scheduler, "base_lrs"):
+                self._scheduler.base_lrs = [learning_rate for _ in self._scheduler.base_lrs]
+            return self.current_hyperparameters()
+
+    def update_learning_rate(self, learning_rate: float) -> None:
+        self.update_hyperparameters(learning_rate=learning_rate)
+
+    def current_hyperparameters(self) -> dict[str, float | None]:
+        if self._optimizer is None or not self._optimizer.param_groups:
+            return {
+                "learning_rate": self.config.optimizer.learning_rate,
+                "weight_decay": self.config.optimizer.weight_decay,
+                "momentum": self.config.optimizer.momentum,
+            }
+        group = self._optimizer.param_groups[0]
+        return {
+            "learning_rate": group.get("lr"),
+            "weight_decay": group.get("weight_decay"),
+            "momentum": group.get("momentum"),
+        }
 
     def run(self, status_callback: Any | None = None) -> TrainResult:
         import torch
 
         seed_everything(self.config.seed)
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        if not self.config.resume_checkpoint:
+            self._reset_fresh_run_artifacts()
         save_resolved_config(self.run_dir / "config.json", self.config)
 
         train_loader, val_loader = build_dataloaders(self.config)
@@ -76,10 +118,14 @@ class Trainer:
         optimizer = build_optimizer(self.config, model.parameters())
         scheduler = build_scheduler(self.config, optimizer)
         self._optimizer = optimizer
+        self._scheduler = scheduler
+        self._write_status("running", message="starting")
+        self._poll_runtime_hyperparameters(epoch=0, global_step=0, status_callback=status_callback)
 
         start_epoch = 1
         global_step = 0
         best_metric: float | None = None
+        last_epoch = 0
         if self.config.resume_checkpoint:
             checkpoint = load_checkpoint(self.config.resume_checkpoint, map_location=str(device))
             model.load_state_dict(checkpoint["model"])
@@ -90,8 +136,10 @@ class Trainer:
             global_step = int(checkpoint["global_step"])
             best_metric = checkpoint.get("best_metric")
             restore_rng_state(checkpoint.get("rng_state"))
+            last_epoch = max(0, start_epoch - 1)
+            self._write_status("running", epoch=last_epoch, global_step=global_step, message="resumed")
 
-        last_epoch = max(0, start_epoch - 1)
+        last_epoch = max(last_epoch, start_epoch - 1)
         for epoch in range(start_epoch, self.config.epochs + 1):
             if self.stop_event.is_set():
                 break
@@ -112,9 +160,7 @@ class Trainer:
                 "global_step": global_step,
                 "loss": train_loss,
             }
-            append_metric(self.metrics_path, metric)
-            if status_callback:
-                status_callback(metric)
+            self._emit_metric(metric, status_callback=status_callback)
 
             val_loss = None
             if val_loader is not None and not self.stop_event.is_set():
@@ -125,9 +171,7 @@ class Trainer:
                     "global_step": global_step,
                     "loss": val_loss,
                 }
-                append_metric(self.metrics_path, val_metric)
-                if status_callback:
-                    status_callback(val_metric)
+                self._emit_metric(val_metric, status_callback=status_callback)
 
             if scheduler is not None:
                 scheduler.step()
@@ -159,6 +203,8 @@ class Trainer:
                     best_metric=best_metric,
                 )
 
+        final_status = "stopped" if self.stop_event.is_set() else "completed"
+        self._write_status(final_status, epoch=last_epoch, global_step=global_step, message=final_status)
         return TrainResult(epoch=last_epoch, global_step=global_step, best_metric=best_metric)
 
     def _train_epoch(
@@ -182,6 +228,7 @@ class Trainer:
             if self.stop_event.is_set():
                 break
             self.pause_event.wait()
+            self._poll_runtime_hyperparameters(epoch=epoch, global_step=global_step, status_callback=status_callback)
             inputs, targets = _unpack_batch(batch)
             inputs = _move_to_device(inputs, device)
             targets = _move_to_device(targets, device)
@@ -199,8 +246,7 @@ class Trainer:
                 "global_step": global_step,
                 "loss": total_loss / batches,
             }
-            if status_callback:
-                status_callback(metric)
+            self._emit_metric(metric, status_callback=status_callback)
         return total_loss / max(1, batches), global_step
 
     def _validate(self, model: Any, val_loader: Any, criterion: Any, device: Any) -> float:
@@ -219,6 +265,83 @@ class Trainer:
                 total_loss += float(loss.detach().cpu().item())
                 batches += 1
         return total_loss / max(1, batches)
+
+    def _poll_runtime_hyperparameters(self, *, epoch: int, global_step: int, status_callback: Any | None) -> None:
+        if not self.controls_path.exists():
+            return
+        mtime = self.controls_path.stat().st_mtime
+        if self._controls_mtime == mtime:
+            return
+        self._controls_mtime = mtime
+        try:
+            controls = RuntimeHyperparameters(**read_json(self.controls_path))
+        except Exception as exc:
+            self._write_status("running", epoch=epoch, global_step=global_step, message=f"invalid controls: {exc}")
+            return
+        values = controls.model_dump(exclude_none=True)
+        current = self.update_hyperparameters(**values)
+        metric = {
+            "type": "hparams",
+            "epoch": epoch,
+            "global_step": global_step,
+            **current,
+        }
+        self._emit_metric(metric, status_callback=status_callback)
+
+    def _emit_metric(self, metric: dict[str, Any], *, status_callback: Any | None) -> None:
+        append_metric(self.metrics_path, metric)
+        if status_callback:
+            status_callback(metric)
+        self._write_status_from_metric(metric)
+
+    def _write_status_from_metric(self, metric: dict[str, Any]) -> None:
+        status = "running"
+        epoch = int(metric.get("epoch", 0))
+        global_step = int(metric.get("global_step", 0))
+        latest_train_loss = None
+        latest_val_loss = None
+        if metric["type"].startswith("train"):
+            latest_train_loss = float(metric["loss"])
+        elif metric["type"] == "val":
+            latest_val_loss = float(metric["loss"])
+        self._write_status(
+            status,
+            epoch=epoch,
+            global_step=global_step,
+            latest_train_loss=latest_train_loss,
+            latest_val_loss=latest_val_loss,
+            message="running",
+        )
+
+    def _write_status(
+        self,
+        status: str,
+        *,
+        epoch: int = 0,
+        global_step: int = 0,
+        latest_train_loss: float | None = None,
+        latest_val_loss: float | None = None,
+        message: str = "",
+    ) -> None:
+        previous = read_json(self.status_path)
+        payload = {
+            "status": status,
+            "run_name": self.config.run_name,
+            "epoch": epoch or int(previous.get("epoch", 0)),
+            "global_step": global_step or int(previous.get("global_step", 0)),
+            "latest_train_loss": latest_train_loss
+            if latest_train_loss is not None
+            else previous.get("latest_train_loss"),
+            "latest_val_loss": latest_val_loss if latest_val_loss is not None else previous.get("latest_val_loss"),
+            "message": message,
+            "updated_at": time.time(),
+            **self.current_hyperparameters(),
+        }
+        write_json(self.status_path, payload)
+
+    def _reset_fresh_run_artifacts(self) -> None:
+        for path in (self.metrics_path, self.status_path, self.latest_path, self.best_path):
+            path.unlink(missing_ok=True)
 
 
 class TrainingService:
@@ -291,6 +414,18 @@ class TrainingService:
                 raise RuntimeError("No active training run")
             self._trainer.update_learning_rate(learning_rate)
             self._snapshot.message = f"learning rate set to {learning_rate}"
+            self._snapshot.learning_rate = learning_rate
+            return self._snapshot.model_copy()
+
+    def update_hyperparameters(self, controls: RuntimeHyperparameters) -> StatusSnapshot:
+        with self._lock:
+            if self._trainer is None or self._thread is None or not self._thread.is_alive():
+                raise RuntimeError("No active training run")
+            current = self._trainer.update_hyperparameters(**controls.model_dump(exclude_none=True))
+            self._snapshot.learning_rate = current["learning_rate"]
+            self._snapshot.weight_decay = current["weight_decay"]
+            self._snapshot.momentum = current["momentum"]
+            self._snapshot.message = "runtime hyperparameters updated"
             return self._snapshot.model_copy()
 
     def wait_for_metric(self, timeout: float | None = None) -> dict[str, Any] | None:
@@ -325,6 +460,10 @@ class TrainingService:
                 self._snapshot.latest_train_loss = float(metric["loss"])
             elif metric["type"] == "val":
                 self._snapshot.latest_val_loss = float(metric["loss"])
+            elif metric["type"] == "hparams":
+                self._snapshot.learning_rate = metric.get("learning_rate")
+                self._snapshot.weight_decay = metric.get("weight_decay")
+                self._snapshot.momentum = metric.get("momentum")
             if self._snapshot.status != "paused":
                 self._snapshot.status = "running"
                 self._snapshot.message = "running"
