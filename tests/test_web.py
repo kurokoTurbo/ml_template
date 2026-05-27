@@ -32,6 +32,8 @@ def test_config_page_loads() -> None:
     assert "Validation loss" in response.text
     assert "Global step / epoch" in response.text
     assert "Loss" in response.text
+    assert '<select name="run_name" id="runSelect">' in response.text
+    assert "Refresh runs" in response.text
     assert ">Start<" not in response.text
     assert ">Stop<" not in response.text
 
@@ -43,9 +45,35 @@ def test_config_page_preserves_runtime_inputs_while_editing() -> None:
 
     assert response.status_code == 200
     assert "async function refresh({ updateRuntimeFields = false } = {})" in response.text
+    assert "async function refreshRuns({ preserveSelection = true } = {})" in response.text
     assert "setInterval(refresh, 1000);" in response.text
-    assert "refresh({ updateRuntimeFields: true });" in response.text
+    assert "refreshRuns().then(() => refresh({ updateRuntimeFields: true }));" in response.text
     assert "if (updateRuntimeFields) syncRuntimeFields(status);" in response.text
+
+
+def test_runs_endpoint_returns_checkpoint_subdirectories(tmp_path) -> None:
+    client = TestClient(app)
+    (tmp_path / "zeta").mkdir()
+    (tmp_path / "alpha").mkdir()
+    (tmp_path / "_torch_hub").mkdir()
+    (tmp_path / "not-a-run.txt").write_text("ignored", encoding="utf-8")
+
+    response = client.get("/api/runs", params={"checkpoint_dir": str(tmp_path)})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "checkpoint_dir": str(tmp_path),
+        "runs": ["alpha", "zeta"],
+    }
+
+
+def test_runs_endpoint_returns_empty_list_for_missing_checkpoint_dir(tmp_path) -> None:
+    client = TestClient(app)
+
+    response = client.get("/api/runs", params={"checkpoint_dir": str(tmp_path / "missing")})
+
+    assert response.status_code == 200
+    assert response.json()["runs"] == []
 
 
 def test_status_rejects_invalid_run_name() -> None:

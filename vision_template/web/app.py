@@ -27,6 +27,27 @@ def get_status(
     return _monitor_snapshot(_run_dir(checkpoint_dir, run_name))
 
 
+@app.get("/api/runs")
+def get_runs(checkpoint_dir: str = Query(default="runs")) -> dict[str, Any]:
+    root = Path(checkpoint_dir)
+    if not root.exists():
+        return {"checkpoint_dir": str(root), "runs": []}
+    if not root.is_dir():
+        raise HTTPException(status_code=422, detail="checkpoint_dir must be a directory")
+    try:
+        runs = sorted(
+            [
+                entry.name
+                for entry in root.iterdir()
+                if entry.is_dir() and not entry.name.startswith((".", "_"))
+            ],
+            key=str.casefold,
+        )
+    except OSError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {"checkpoint_dir": str(root), "runs": runs}
+
+
 @app.get("/api/metrics")
 def get_metrics(
     run_name: str = Query(default="default"),
@@ -164,7 +185,7 @@ HTML = """
     fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 12px; }
     legend { font-weight: 700; margin-bottom: 2px; color: #253142; }
     label { display: grid; gap: 5px; font-size: 12px; color: #4b5a6d; }
-    input { min-width: 0; border: 1px solid #c8d1dc; border-radius: 6px; padding: 8px 9px; font: inherit; background: #fff; color: #1c2430; }
+    input, select { min-width: 0; border: 1px solid #c8d1dc; border-radius: 6px; padding: 8px 9px; font: inherit; background: #fff; color: #1c2430; }
     .actions { display: flex; flex-wrap: wrap; gap: 8px; }
     button { border: 1px solid #1d4f91; background: #2368bd; color: white; border-radius: 6px; padding: 8px 12px; font-weight: 700; cursor: pointer; }
     button.secondary { background: #fff; color: #1d4f91; }
@@ -193,9 +214,10 @@ HTML = """
       <form id="controlForm">
         <fieldset>
           <legend>Run</legend>
-          <label>Run name <input name="run_name" value="default"></label>
           <label>Checkpoint dir <input name="checkpoint_dir" value="runs"></label>
+          <label>Run <select name="run_name" id="runSelect"><option value="default">default</option></select></label>
           <div class="actions">
+            <button class="secondary" type="button" id="refreshRunsBtn">Refresh runs</button>
             <button class="secondary" type="button" id="loadBtn">Load</button>
           </div>
         </fieldset>
@@ -227,6 +249,7 @@ HTML = """
   <script>
     const form = document.getElementById('controlForm');
     const message = document.getElementById('message');
+    const runSelect = document.getElementById('runSelect');
     const metrics = [];
     const ctx = document.getElementById('chart').getContext('2d');
     const runtimeFields = ['learning_rate', 'weight_decay', 'momentum'];
@@ -238,6 +261,9 @@ HTML = """
     }
     function query() {
       return new URLSearchParams({ run_name: text('run_name'), checkpoint_dir: text('checkpoint_dir') });
+    }
+    function checkpointQuery() {
+      return new URLSearchParams({ checkpoint_dir: text('checkpoint_dir') });
     }
     function format(value) {
       return value === null || value === undefined ? '-' : String(value);
@@ -259,6 +285,29 @@ HTML = """
       const metricsResponse = await fetch(`/api/metrics?${query()}`);
       metrics.splice(0, metrics.length, ...await metricsResponse.json());
       draw();
+    }
+    async function refreshRuns({ preserveSelection = true } = {}) {
+      const previous = text('run_name') || 'default';
+      try {
+        const response = await fetch(`/api/runs?${checkpointQuery()}`);
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || 'failed to load runs');
+        const runs = Array.isArray(data.runs) ? data.runs : [];
+        const selected = preserveSelection && runs.includes(previous) ? previous : (runs[0] || 'default');
+        setRunOptions(runs, selected);
+      }
+      catch (error) { message.textContent = error.message; }
+    }
+    function setRunOptions(runs, selected) {
+      const values = runs.length ? runs : [selected || 'default'];
+      runSelect.replaceChildren();
+      for (const value of values) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = value;
+        runSelect.appendChild(option);
+      }
+      runSelect.value = values.includes(selected) ? selected : values[0];
     }
     function draw() {
       const width = 900;
@@ -444,12 +493,24 @@ HTML = """
       }
       catch (error) { message.textContent = error.message; }
     });
+    document.getElementById('refreshRunsBtn').onclick = async () => {
+      await refreshRuns();
+    };
     document.getElementById('loadBtn').onclick = async () => {
       metrics.length = 0;
       await refresh({ updateRuntimeFields: true });
     };
+    runSelect.addEventListener('change', async () => {
+      metrics.length = 0;
+      await refresh({ updateRuntimeFields: true });
+    });
+    form.elements.checkpoint_dir.addEventListener('change', async () => {
+      metrics.length = 0;
+      await refreshRuns({ preserveSelection: false });
+      await refresh({ updateRuntimeFields: true });
+    });
     setInterval(refresh, 1000);
-    refresh({ updateRuntimeFields: true });
+    refreshRuns().then(() => refresh({ updateRuntimeFields: true }));
   </script>
 </body>
 </html>
