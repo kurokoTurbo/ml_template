@@ -6,12 +6,9 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.115.0",
-    "joblib>=1.5.3",
     "pydantic>=2.10.0",
-    "scikit-learn>=1.8.0",
     "torch>=2.7.0",
     "torchvision>=0.22.0",
-    "ultralytics>=8.4.56",
     "uvicorn[standard]>=0.34.0",
 ]
 
