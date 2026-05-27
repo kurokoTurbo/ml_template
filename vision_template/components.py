@@ -20,7 +20,7 @@ def seed_everything(seed: int) -> None:
         import numpy as np
 
         np.random.seed(seed)
-    except Exception:
+    except ImportError:
         pass
 
 
