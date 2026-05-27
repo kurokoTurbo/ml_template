@@ -5,16 +5,15 @@ INSTANCE_ID="${INSTANCE_ID:-37944265}"
 SSH_USER="${SSH_USER:-root}"
 SSH_HOST="${SSH_HOST:-ssh5.vast.ai}"
 SSH_PORT="${SSH_PORT:-22857}"
-REMOTE_DIR="${REMOTE_DIR:-/workspace/rag_template}"
+REMOTE_DIR="${REMOTE_DIR:-/workspace/vision_template}"
 
 APP_HOST="${APP_HOST:-0.0.0.0}"
 APP_PORT="${APP_PORT:-8000}"
-DATABASE_URL="${DATABASE_URL:-postgresql://rag:rag@localhost:5432/rag}"
-PGVECTOR_REF="${PGVECTOR_REF:-master}"
 KILL_APP_PORT="${KILL_APP_PORT:-1}"
 RUN_TESTS="${RUN_TESTS:-0}"
 ENABLE_PUBLIC_TUNNEL="${ENABLE_PUBLIC_TUNNEL:-1}"
 RESTART_PUBLIC_TUNNEL="${RESTART_PUBLIC_TUNNEL:-0}"
+STOP_EXISTING_TRAINING="${STOP_EXISTING_TRAINING:-1}"
 USE_VASTAI_CLI="${USE_VASTAI_CLI:-0}"
 
 log() {
@@ -26,12 +25,35 @@ die() {
   exit 1
 }
 
+usage() {
+  cat >&2 <<'EOF'
+Usage:
+  ./deploy_vastai.sh <training-python-args...>
+
+Examples:
+  ./deploy_vastai.sh examples/train_synthetic_dense.py --epochs 5 --device cuda
+  ./deploy_vastai.sh -m examples.finetune_cifar10_resnet --epochs 3 --device cuda
+
+Common environment overrides:
+  SSH_HOST=... SSH_PORT=... SSH_USER=root ./deploy_vastai.sh ...
+  USE_VASTAI_CLI=1 INSTANCE_ID=... ./deploy_vastai.sh ...
+  APP_PORT=8000 ENABLE_PUBLIC_TUNNEL=0 ./deploy_vastai.sh ...
+EOF
+}
+
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "missing required local command: $1"
 }
 
 shell_quote() {
   printf '%q' "$1"
+}
+
+shell_quote_args() {
+  local arg
+  for arg in "$@"; do
+    printf ' %q' "$arg"
+  done
 }
 
 resolve_vastai_ssh() {
@@ -46,6 +68,11 @@ resolve_vastai_ssh() {
   SSH_USER="${user_host%@*}"
   SSH_HOST="${user_host#*@}"
 }
+
+if (($# == 0)); then
+  usage
+  die "training script arguments are required"
+fi
 
 if [[ "$USE_VASTAI_CLI" == "1" ]]; then
   log "Resolving SSH endpoint from Vast.ai instance ${INSTANCE_ID}"
@@ -63,6 +90,7 @@ SSH_OPTS=(
 )
 
 REMOTE="${SSH_USER}@${SSH_HOST}"
+REMOTE_SCRIPT_ARGS="$(shell_quote_args "$@")"
 
 ssh_remote() {
   ssh "${SSH_OPTS[@]}" "$REMOTE" "$@"
@@ -80,13 +108,18 @@ tar \
   --exclude='./.venv' \
   --exclude='./.pytest_cache' \
   --exclude='./.idea' \
+  --exclude='./data' \
   --exclude='./logs' \
+  --exclude='./run' \
+  --exclude='./runs' \
   --exclude='*/__pycache__' \
   -czf - . | ssh "${SSH_OPTS[@]}" "$REMOTE" "tar -xzf - -C $(shell_quote "$REMOTE_DIR")"
 
-log "Installing dependencies and starting the app on the Vast.ai instance"
-ssh_remote "cd $(shell_quote "$REMOTE_DIR") && APP_HOST=$(shell_quote "$APP_HOST") APP_PORT=$(shell_quote "$APP_PORT") DATABASE_URL=$(shell_quote "$DATABASE_URL") PGVECTOR_REF=$(shell_quote "$PGVECTOR_REF") KILL_APP_PORT=$(shell_quote "$KILL_APP_PORT") RUN_TESTS=$(shell_quote "$RUN_TESTS") ENABLE_PUBLIC_TUNNEL=$(shell_quote "$ENABLE_PUBLIC_TUNNEL") RESTART_PUBLIC_TUNNEL=$(shell_quote "$RESTART_PUBLIC_TUNNEL") bash -s" <<'REMOTE_SCRIPT'
+log "Installing dependencies and starting the web UI plus training on the Vast.ai instance"
+ssh_remote "cd $(shell_quote "$REMOTE_DIR") && APP_HOST=$(shell_quote "$APP_HOST") APP_PORT=$(shell_quote "$APP_PORT") KILL_APP_PORT=$(shell_quote "$KILL_APP_PORT") RUN_TESTS=$(shell_quote "$RUN_TESTS") ENABLE_PUBLIC_TUNNEL=$(shell_quote "$ENABLE_PUBLIC_TUNNEL") RESTART_PUBLIC_TUNNEL=$(shell_quote "$RESTART_PUBLIC_TUNNEL") STOP_EXISTING_TRAINING=$(shell_quote "$STOP_EXISTING_TRAINING") bash -s --${REMOTE_SCRIPT_ARGS}" <<'REMOTE_SCRIPT'
 set -Eeuo pipefail
+
+TRAINING_ARGS=("$@")
 
 log() {
   printf '\n[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
@@ -102,198 +135,6 @@ process_is_running() {
   [[ -d "/proc/${pid}" ]] || return 1
   state="$(awk '/^State:/ {print $2}' "/proc/${pid}/status" 2>/dev/null || true)"
   [[ "$state" != "Z" ]]
-}
-
-replace_stale_deploy_lock() {
-  exec 9>&-
-  rm -f run/deploy.lock
-  exec 9>run/deploy.lock
-  flock -n 9 || die "deploy lock is still held after stale cleanup in ${PWD}"
-}
-
-acquire_deploy_lock() {
-  mkdir -p logs run
-  exec 9>run/deploy.lock
-
-  if command -v flock >/dev/null 2>&1; then
-    if ! flock -n 9; then
-      local deploy_pid
-      deploy_pid="$(cat run/deploy.pid 2>/dev/null || true)"
-
-      if [[ "$deploy_pid" =~ ^[0-9]+$ ]] && process_is_running "$deploy_pid"; then
-        log "Waiting for another deploy process ${deploy_pid} to finish"
-        flock -w 300 9 || die "another deploy is already running in ${PWD}"
-      else
-        log "Deploy lock is held without an active deploy process; stopping old services to clear it"
-        stop_pid_file run/uvicorn.pid "uvicorn"
-        replace_stale_deploy_lock
-      fi
-    fi
-  fi
-
-  printf '%s\n' "$$" > run/deploy.pid
-  trap 'rm -f run/deploy.pid' EXIT
-}
-
-apt_install() {
-  if ! command -v apt-get >/dev/null 2>&1; then
-    die "apt-get is not available on this image; install PostgreSQL, build tools, curl, and git manually"
-  fi
-
-  apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
-}
-
-ensure_base_packages() {
-  local missing=()
-  for cmd in curl git make gcc pg_config psql pg_isready; do
-    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
-  done
-
-  if ((${#missing[@]} > 0)); then
-    log "Installing system packages"
-    apt_install \
-      ca-certificates \
-      curl \
-      git \
-      build-essential \
-      postgresql \
-      postgresql-contrib \
-      postgresql-server-dev-all
-  fi
-}
-
-ensure_uv() {
-  export PATH="/root/.local/bin:/root/.cargo/bin:$PATH"
-  if ! command -v uv >/dev/null 2>&1; then
-    log "Installing uv"
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    export PATH="/root/.local/bin:/root/.cargo/bin:$PATH"
-  fi
-}
-
-start_postgres() {
-  log "Starting PostgreSQL"
-
-  if command -v pg_ctlcluster >/dev/null 2>&1; then
-    local cluster version name
-    cluster="$(pg_lsclusters --no-header 2>/dev/null | awk 'NR == 1 {print $1 " " $2}')"
-
-    if [[ -n "$cluster" ]]; then
-      read -r version name <<<"$cluster"
-      pg_ctlcluster "$version" "$name" start || true
-    else
-      version="$(find /usr/lib/postgresql -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V | tail -n 1)"
-      [[ -n "$version" ]] || die "could not determine installed PostgreSQL version"
-      pg_createcluster "$version" main --start
-    fi
-  elif command -v service >/dev/null 2>&1; then
-    service postgresql start || true
-  else
-    die "could not find pg_ctlcluster or service to start PostgreSQL"
-  fi
-
-  for _ in $(seq 1 30); do
-    if pg_isready -h localhost -p 5432 >/dev/null 2>&1; then
-      return
-    fi
-    sleep 1
-  done
-
-  die "PostgreSQL did not become ready"
-}
-
-ensure_pgvector() {
-  local extension_dir
-  extension_dir="$(pg_config --sharedir)/extension"
-
-  if [[ ! -f "${extension_dir}/vector.control" ]]; then
-    log "Building pgvector from ${PGVECTOR_REF}"
-    rm -rf /tmp/pgvector
-    if ! git clone --depth 1 --branch "$PGVECTOR_REF" https://github.com/pgvector/pgvector.git /tmp/pgvector; then
-      rm -rf /tmp/pgvector
-      git clone --depth 1 https://github.com/pgvector/pgvector.git /tmp/pgvector
-    fi
-    make -C /tmp/pgvector
-    make -C /tmp/pgvector install
-  fi
-}
-
-configure_database() {
-  log "Configuring database and vector extension"
-
-  runuser -u postgres -- psql -v ON_ERROR_STOP=1 <<'SQL'
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'rag') THEN
-    CREATE ROLE rag LOGIN PASSWORD 'rag';
-  ELSE
-    ALTER ROLE rag WITH LOGIN PASSWORD 'rag';
-  END IF;
-END
-$$;
-
-SELECT 'CREATE DATABASE rag OWNER rag'
-WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'rag')\gexec
-SQL
-
-  runuser -u postgres -- psql -d rag -v ON_ERROR_STOP=1 <<'SQL'
-CREATE EXTENSION IF NOT EXISTS vector;
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
-GRANT ALL PRIVILEGES ON DATABASE rag TO rag;
-GRANT ALL ON SCHEMA public TO rag;
-SQL
-}
-
-prepare_env_file() {
-  if [[ ! -f .env ]]; then
-    if [[ -f .env.example ]]; then
-      cp .env.example .env
-    else
-      touch .env
-    fi
-  fi
-
-  local env_tmp
-  env_tmp="$(mktemp)"
-  awk -v database_url="$DATABASE_URL" '
-    BEGIN { replaced = 0 }
-    /^DATABASE_URL=/ {
-      if (!replaced) {
-        print "DATABASE_URL=" database_url
-        replaced = 1
-      }
-      next
-    }
-    { print }
-    END {
-      if (!replaced) {
-        print ""
-        print "DATABASE_URL=" database_url
-      }
-    }
-  ' .env > "$env_tmp"
-  mv "$env_tmp" .env
-}
-
-install_python_deps() {
-  log "Installing Python dependencies"
-  uv python install 3.13
-
-  if [[ "$RUN_TESTS" == "1" ]]; then
-    uv sync --locked --extra dev --python 3.13
-    uv run pytest
-  else
-    uv sync --locked --python 3.13
-  fi
-}
-
-health_url() {
-  local host="$APP_HOST"
-  if [[ "$host" == "0.0.0.0" || "$host" == "::" ]]; then
-    host="127.0.0.1"
-  fi
-  printf 'http://%s:%s/api/health' "$host" "$APP_PORT"
 }
 
 stop_pid_file() {
@@ -325,19 +166,103 @@ stop_pid_file() {
   rm -f "$pid_file"
 }
 
-start_app() {
-  log "Starting uvicorn on ${APP_HOST}:${APP_PORT}"
-  mkdir -p logs run
-  stop_pid_file run/uvicorn.pid "uvicorn"
+replace_stale_deploy_lock() {
+  exec 9>&-
+  rm -f run/deploy.lock
+  exec 9>run/deploy.lock
+  flock -n 9 || die "deploy lock is still held after stale cleanup in ${PWD}"
+}
 
-  if [[ "$KILL_APP_PORT" == "1" ]]; then
-    mapfile -t port_pids < <(.venv/bin/python - "$APP_HOST" "$APP_PORT" <<'PY'
+acquire_deploy_lock() {
+  mkdir -p logs run
+  exec 9>run/deploy.lock
+
+  if command -v flock >/dev/null 2>&1; then
+    if ! flock -n 9; then
+      local deploy_pid
+      deploy_pid="$(cat run/deploy.pid 2>/dev/null || true)"
+
+      if [[ "$deploy_pid" =~ ^[0-9]+$ ]] && process_is_running "$deploy_pid"; then
+        log "Waiting for another deploy process ${deploy_pid} to finish"
+        flock -w 300 9 || die "another deploy is already running in ${PWD}"
+      else
+        log "Deploy lock is held without an active deploy process; stopping old services to clear it"
+        stop_pid_file run/uvicorn.pid "uvicorn"
+        [[ "$STOP_EXISTING_TRAINING" == "1" ]] && stop_pid_file run/training.pid "training"
+        replace_stale_deploy_lock
+      fi
+    fi
+  fi
+
+  printf '%s\n' "$$" > run/deploy.pid
+  trap 'rm -f run/deploy.pid' EXIT
+}
+
+apt_install() {
+  if ! command -v apt-get >/dev/null 2>&1; then
+    die "apt-get is not available on this image; install curl, git, and build tools manually"
+  fi
+
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+}
+
+ensure_base_packages() {
+  local missing=()
+  for cmd in curl git gcc g++; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+  done
+
+  if ((${#missing[@]} > 0)); then
+    log "Installing system packages"
+    apt_install \
+      ca-certificates \
+      curl \
+      git \
+      build-essential
+  fi
+}
+
+ensure_uv() {
+  export PATH="/root/.local/bin:/root/.cargo/bin:$PATH"
+  if ! command -v uv >/dev/null 2>&1; then
+    log "Installing uv"
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+    export PATH="/root/.local/bin:/root/.cargo/bin:$PATH"
+  fi
+}
+
+install_python_deps() {
+  log "Installing Python dependencies"
+  uv python install 3.13
+
+  if [[ "$RUN_TESTS" == "1" ]]; then
+    uv sync --locked --group dev --python 3.13
+    uv run pytest
+  else
+    uv sync --locked --no-dev --python 3.13
+  fi
+}
+
+health_url() {
+  local host="$APP_HOST"
+  if [[ "$host" == "0.0.0.0" || "$host" == "::" ]]; then
+    host="127.0.0.1"
+  fi
+  printf 'http://%s:%s/' "$host" "$APP_PORT"
+}
+
+stop_port_listener() {
+  if [[ "$KILL_APP_PORT" != "1" ]]; then
+    return
+  fi
+
+  mapfile -t port_pids < <(.venv/bin/python - "$APP_PORT" <<'PY'
 import os
 import socket
 import sys
 
-host = sys.argv[1]
-port = int(sys.argv[2])
+port = int(sys.argv[1])
 targets = {
     f"{port:04X}",
     f"{socket.htons(port):04X}",
@@ -380,39 +305,74 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
 PY
 )
 
-    if ((${#port_pids[@]} > 0)); then
-      log "Stopping existing process on port ${APP_PORT}: ${port_pids[*]}"
-      kill "${port_pids[@]}" || true
-      for _ in $(seq 1 10); do
-        remaining=()
-        for pid in "${port_pids[@]}"; do
-          kill -0 "$pid" >/dev/null 2>&1 && remaining+=("$pid")
-        done
-        ((${#remaining[@]} == 0)) && break
-        sleep 1
-      done
+  if ((${#port_pids[@]} > 0)); then
+    log "Stopping existing process on port ${APP_PORT}: ${port_pids[*]}"
+    kill "${port_pids[@]}" || true
+    for _ in $(seq 1 10); do
+      remaining=()
       for pid in "${port_pids[@]}"; do
-        kill -0 "$pid" >/dev/null 2>&1 && kill -9 "$pid" || true
+        kill -0 "$pid" >/dev/null 2>&1 && remaining+=("$pid")
       done
-    fi
+      ((${#remaining[@]} == 0)) && break
+      sleep 1
+    done
+    for pid in "${port_pids[@]}"; do
+      kill -0 "$pid" >/dev/null 2>&1 && kill -9 "$pid" || true
+    done
   fi
+}
 
-  nohup env DATABASE_URL="$DATABASE_URL" \
-    uv run uvicorn rag_template.app:app --host "$APP_HOST" --port "$APP_PORT" \
+start_web_ui() {
+  log "Starting web UI on ${APP_HOST}:${APP_PORT}"
+  mkdir -p logs run
+  stop_pid_file run/uvicorn.pid "uvicorn"
+  stop_port_listener
+
+  nohup uv run uvicorn vision_template.web.app:app --host "$APP_HOST" --port "$APP_PORT" \
     9>&- </dev/null \
     > logs/uvicorn.out 2>&1 &
   echo "$!" > run/uvicorn.pid
 
   for _ in $(seq 1 60); do
     if curl -fsS "$(health_url)" >/dev/null 2>&1; then
-      log "App is healthy"
+      log "Web UI is ready"
       return
     fi
     sleep 1
   done
 
   tail -n 80 logs/uvicorn.out >&2 || true
-  die "app did not become healthy"
+  die "web UI did not become ready"
+}
+
+start_training() {
+  log "Starting training: uv run python ${TRAINING_ARGS[*]}"
+  mkdir -p logs run runs data
+
+  if [[ "$STOP_EXISTING_TRAINING" == "1" ]]; then
+    stop_pid_file run/training.pid "training"
+  fi
+
+  nohup uv run python "${TRAINING_ARGS[@]}" \
+    9>&- </dev/null \
+    > logs/training.out 2>&1 &
+  echo "$!" > run/training.pid
+
+  local training_pid
+  training_pid="$(cat run/training.pid)"
+  sleep 2
+  if ! process_is_running "$training_pid"; then
+    if wait "$training_pid"; then
+      rm -f run/training.pid
+      log "Training process completed during startup"
+      return
+    else
+      tail -n 80 logs/training.out >&2 || true
+      die "training process exited immediately"
+    fi
+  fi
+
+  log "Training process started with PID ${training_pid}"
 }
 
 ensure_cloudflared() {
@@ -450,7 +410,7 @@ start_public_tunnel() {
     public_url="$(cat run/public_url 2>/dev/null || true)"
 
     if [[ "$old_pid" =~ ^[0-9]+$ && -n "$public_url" ]] && kill -0 "$old_pid" >/dev/null 2>&1; then
-      if curl -fsS --max-time 10 "${public_url%/}/api/health" >/dev/null 2>&1; then
+      if curl -fsS --max-time 10 "${public_url%/}/" >/dev/null 2>&1; then
         log "Keeping existing public Cloudflare tunnel: ${public_url}"
         return
       fi
@@ -485,12 +445,9 @@ start_public_tunnel() {
 acquire_deploy_lock
 ensure_base_packages
 ensure_uv
-start_postgres
-ensure_pgvector
-configure_database
-prepare_env_file
 install_python_deps
-start_app
+start_web_ui
+start_training
 start_public_tunnel
 REMOTE_SCRIPT
 
@@ -500,11 +457,11 @@ cat <<EOF
 
 Deploy complete.
 
-App process:
+Training log:
+  ssh -p ${SSH_PORT} ${REMOTE} 'cd ${REMOTE_DIR} && tail -f logs/training.out'
+
+Web UI log:
   ssh -p ${SSH_PORT} ${REMOTE} 'cd ${REMOTE_DIR} && tail -f logs/uvicorn.out'
-  
-Logs:
-  ssh -p ${SSH_PORT} ${REMOTE} 'cd ${REMOTE_DIR} && tail -f logs/cloudflared.out'
 
 SSH tunnel fallback:
   ssh -p ${SSH_PORT} ${REMOTE} -L 8080:localhost:${APP_PORT}
