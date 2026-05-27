@@ -10,3 +10,7 @@ wheels/
 .venv
 
 .idea
+
+# Generated local data and training outputs
+data/
+runs/

@@ -36,7 +36,7 @@ url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [tool.hatch.build.targets.wheel]
-packages = ["vision_template"]
+packages = ["vision_template", "examples"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

@@ -36,6 +36,7 @@ class ImageFolderConfig(BaseModel):
 
 class CustomDatasetConfig(BaseModel):
     dataloaders_factory: str = ""
+    kwargs: dict[str, Any] = Field(default_factory=dict)
 
 
 class DatasetConfig(BaseModel):
